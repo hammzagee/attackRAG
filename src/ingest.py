@@ -2,17 +2,16 @@ import sys
 import json
 import yaml
 import hashlib
-import re
+import os
+import signal
+import sqlite3
+import sys
 import argparse
-from collections import Counter
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from typing import List, Dict, Any, Optional
-
 import pymupdf  # pymupdf lib
-from bs4 import BeautifulSoup
-
 from langchain_text_splitters import RecursiveCharacterTextSplitter, RecursiveJsonSplitter,\
     MarkdownHeaderTextSplitter, HTMLSemanticPreservingSplitter, Language
 
@@ -20,6 +19,8 @@ DEFAULT_CHUNKS_PATH = "res/processed_chunks.json"
 DEFAULT_CONTEXT_WINDOW = 8192
 DEFAULT_CHUNKS_REQUESTED = 5
 DEFAULT_OVERLAP_RATIO = 0.12
+
+PIPELINE_VERSION = 1  # bump when parser logic changes, to force re-chunking
 
 CODE_EXTENSIONS = {
     ".py", ".go", ".js", ".jsx", ".ts", ".tsx",
@@ -71,6 +72,9 @@ EXT_TO_LANGUAGE = {
     for ext, lang_name in _EXT_TO_LANG_NAME.items()
     if ext in CODE_EXTENSIONS and hasattr(Language, lang_name)
 }
+
+def parse_file(path, category, chunk_size, overlap):
+    return PARSERS[path.suffix.lower()](path, category, chunk_size, overlap)
 
 def calculate_chunk_size(context_window: int, chunks_requested: int, prompt_overhead: int = 1200,
     answer_reserve: int = 1500, chunk_overhead: int = 50, embedding_max_tokens: Optional[int] = None,
@@ -213,7 +217,7 @@ def _emit_chunks(content: str, base_meta: Dict[str, Any], path: Path, max_chunk_
     return out
 
 
-def chunk_json(file_path: Path, category: str, max_chunk_size: int = 1200, overlap: int = 200) -> List[Dict[str, Any]]:
+def chunk_json(file_path: Path,category: str,max_chunk_size: int = 1200, overlap: int = 200) -> List[Dict[str, Any]]:
     data = json.loads(file_path.read_text(encoding="utf-8", errors="ignore"))
 
     # 1. STIX 2.1 Bundle (MITRE ATT&CK, CISA STIX JSON)
@@ -226,7 +230,7 @@ def chunk_json(file_path: Path, category: str, max_chunk_size: int = 1200, overl
 
     # 2. NVD CVE 2.0 Feed
     if isinstance(data, dict) and "vulnerabilities" in data:
-        return _parse_nvd_feed(data, file_path, category, max_chunk_size, overlap)
+        return _parse_nvd_feed(data, file_path, category)
 
     # 3. MISP Event JSON
     if isinstance(data, dict) and "Event" in data and isinstance(data["Event"], dict):
@@ -525,7 +529,7 @@ def parse_yaml_file(file_path: Path, category: str, chunk_size: int, overlap: in
                 item_yaml = yaml.safe_dump(item, sort_keys=False, allow_unicode=True).strip()
                 meta = {**base_meta, "item_index": item_idx}
                 if len(item_yaml) <= chunk_size:
-                    chunks.append({"chunk_id": generate_chunk_id(file_path.name, item_yaml),
+                    chunks.append({"chunk_id": generate_chunk_id(file_path.name, item_yaml), 
                                 "data": item_yaml, "metadata": meta})
                 else:
                     for sub_text in fallback_splitter.split_text(section_yaml):
@@ -568,83 +572,166 @@ def parse_html(file_path: Path, category: str, chunk_size: int, overlap: int) ->
     return final
 
 
+PARSERS = {
+    ".pdf": parse_pdf, ".json": chunk_json,
+    ".yaml": parse_yaml_file, ".yml": parse_yaml_file,
+    ".md": parse_markdown, ".markdown": parse_markdown,
+    ".html": parse_html, ".htm": parse_html,
+    **{ext: chunk_code for ext in CODE_EXTENSIONS},
+}
+
+
+def _fingerprint(path, chunk_size, overlap):
+    digest = hashlib.sha256(f"{PIPELINE_VERSION}|{path}|{chunk_size}|{overlap}|".encode())
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _category(path, root):
+    return path.parent.name if path.parent != root else "general"
+
+
+def _restore(db, output, wanted):
+    """Rewrite output with only the intact chunks of unchanged files."""
+    if not output.is_file() or output.stat().st_size == 0:
+        with db:
+            db.execute("DELETE FROM files") # delete all entries if the db file exists but the chunk file is empty
+    rows = db.execute("SELECT key, fingerprint, start, length, checksum, chunks FROM files").fetchall()
+    kept, used_ids, position = [], set(), 0
+    tmp = output.with_name(output.name + ".tmp")
+    with open(tmp, "wb") as dst:
+        if rows and output.is_file():
+            with open(output, "rb") as src:
+                for key, fp, start, length, checksum, n in rows:
+                    if wanted.get(key) != fp: # check if the fingerprint exists
+                        continue
+                    # find the block in the output_file and compute checksum, if it doesn't match, the source file is parsed again
+                    src.seek(start)
+                    block = src.read(length)
+                    if len(block) != length or hashlib.sha256(block).hexdigest() != checksum:
+                        continue
+                    dst.write(block)
+                    used_ids.update(json.loads(line)["chunk_id"] for line in block.split(b"\n") if line)
+                    kept.append((key, fp, position, length, checksum, n))
+                    position += length
+        dst.flush() # write to OS cache
+        os.fsync(dst.fileno()) # write to disk
+    os.replace(tmp, output) # delete the old file and rename the 'tmp' file to the output file
+    # delete all entries and insert the unchanged files' info
+    with db:
+        db.execute("DELETE FROM files")
+        db.executemany("INSERT INTO files VALUES (?,?,?,?,?,?)", kept)
+    return {row[0]: row[5] for row in kept}, used_ids
+
+
 @dataclass(frozen=True)
 class IngestResult:
     count: int
     errors: tuple[str, ...]
     empty_files: tuple[str, ...]
+    interrupted: int = 0  # signal number, 0 if the run completed
 
 
-def ingest_directory(data_dir, output_path, chunk_size, overlap, *, include_pdfs=True) -> IngestResult:
-    root = Path(data_dir)
-    output = Path(output_path)
-    output_resolved = output.resolve()
-    count = 0
-    errors = []
-    empty_files = []
-    id_counts: Counter[str] = Counter()
+def ingest_directory(data_dir, output_path, chunk_size, overlap, parse_file, extensions) -> IngestResult:
+    """parse_file(path, category, chunk_size, overlap) returns a list of chunk dicts."""
+    root, output = Path(data_dir), Path(output_path)
     if not root.is_dir():
         raise FileNotFoundError(f"Data directory '{data_dir}' does not exist or is not a directory.")
     if chunk_size <= 0 or not 0 <= overlap < chunk_size:
         raise ValueError("Chunk size must be positive and overlap must be smaller than chunk size.")
+    output.parent.mkdir(parents=True, exist_ok=True) # mkdir -p with error suppression
 
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=output.parent, suffix=".tmp", delete=False
-    ) as f:
-        pending = Path(f.name)
-        try:
-            for file_path in sorted(root.rglob("*")):
-                if (
-                    not file_path.is_file()
-                    or file_path.resolve() == output_resolved
-                    or (file_path.suffix.lower() == ".json" and file_path.name.startswith("benchmark_"))
-                ):
-                    continue
+    errors, empty_files, wanted, todo = [], [], {}, []
+    stop = []
 
-                category = file_path.parent.name if file_path.parent != root else "general"
-                ext = file_path.suffix.lower()
-                try:
-                    if ext == ".pdf" and include_pdfs:
-                        parsed = parse_pdf(file_path, category, chunk_size, overlap)
-                    elif ext == ".json":
-                        parsed = chunk_json(file_path, category, chunk_size, overlap)
-                    elif ext in (".yaml", ".yml"):
-                        parsed = parse_yaml_file(file_path, category, chunk_size, overlap)
-                    elif ext in (".md", ".markdown"):
-                        parsed = parse_markdown(file_path, category, chunk_size, overlap)
-                    elif ext in (".html", ".htm"):
-                        parsed = parse_html(file_path, category, chunk_size, overlap)
-                    elif ext in CODE_EXTENSIONS:
-                        parsed = chunk_code(file_path, category, chunk_size, overlap)
-                    else:
-                        continue
-                except Exception as exc:
-                    message = f"{file_path}: {exc}"
-                    errors.append(message)
-                    print(f"[ERROR] {message}", file=sys.stderr)
-                    continue
-                if not parsed:
-                    empty_files.append(str(file_path))
-                    print(f"[WARNING] {file_path}: no chunks produced.", file=sys.stderr)
-                for chunk in parsed:
-                    chunk_id = chunk["chunk_id"]
-                    id_counts[chunk_id] += 1
-                    if id_counts[chunk_id] > 1:
-                        chunk["chunk_id"] = f"{chunk_id}#{id_counts[chunk_id]}"
-                    f.write(json.dumps(chunk, ensure_ascii=False) + "\n")
-                    count += 1
-                print(f"[OK] {file_path}: {len(parsed)} chunks")
-            f.close()
-            if count:
-                pending.replace(output)
-                print(f"\n[DONE] Ingested {count} chunks -> {output}")
-            else:
-                print(f"\n[WARNING] No chunks produced; {output} was not changed.", file=sys.stderr)
-        finally:
-            f.close()
-            pending.unlink(missing_ok=True)
-    return IngestResult(count, tuple(errors), tuple(empty_files))
+    def on_signal(signum, _frame):
+        if stop:  # second signal: quit now
+            os._exit(128 + signum)
+        stop.append(signum)
+        print("\n[STOP] Finishing the current file (signal again to force quit).", file=sys.stderr)
+
+    def fail(path, exc):
+        errors.append(f"{path}: {exc}")
+        print(f"[ERROR] {path}: {exc}", file=sys.stderr)
+
+    # register signal handlers
+    previous = {s: signal.signal(s, on_signal) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGQUIT)} # ctrl+c, kill ,ctrl+\
+    try:
+        for path in sorted(root.rglob("*")):
+            if stop:
+                return IngestResult(0, tuple(errors), (), stop[0])
+            if (not path.is_file() or path.suffix.lower() not in extensions
+                    or path.resolve() == output.resolve()
+                    or (path.suffix.lower() == ".json" and path.name.startswith("benchmark_"))):
+                continue
+            try:
+                # compute the hash of a file and put it into a list
+                key = path.relative_to(root).as_posix() # get the relative path of the file from its root_dir
+                wanted[key] = _fingerprint(path, chunk_size, overlap)
+                todo.append((key, path))
+            except OSError as exc:
+                fail(path, exc)
+
+        with closing(sqlite3.connect(output.with_name(output.name + ".state.db"))) as db:
+            # open/create db: one row per finished file
+            # key: rel_path primary key, fingerprint: sha256 containing rel_path+chunk_size+overlap
+            # start: start posn in the final processed chunk file
+            # length: size of the block (after all chunks are joined with '\n')
+            # checksum: sha256 of the block
+            # chunks: num of chunks it contains
+            with db:
+                db.execute("CREATE TABLE IF NOT EXISTS files (key TEXT PRIMARY KEY, fingerprint TEXT,"
+                           " start INTEGER, length INTEGER, checksum TEXT, chunks INTEGER)")
+            done, used_ids = _restore(db, output, wanted)
+            count = sum(done.values())
+            if done:
+                print(f"[RESUME] Skipping {len(done)} already chunked files ({count} chunks).")
+            todo = [(k, p) for k, p in todo if k not in done]
+
+            with open(output, "ab") as out:
+                def commit(key, path, chunks):
+                    nonlocal count
+                    lines = []
+                    for chunk in chunks:
+                        base, n = chunk["chunk_id"], 1
+                        while chunk["chunk_id"] in used_ids:
+                            n += 1
+                            chunk["chunk_id"] = f"{base}#{n}"
+                        used_ids.add(chunk["chunk_id"])
+                        lines.append(json.dumps(chunk, ensure_ascii=False) + "\n")
+                    block = "".join(lines).encode("utf-8")
+                    start = out.seek(0, os.SEEK_END) # start writing from this pos
+                    out.write(block)
+                    out.flush()
+                    os.fsync(out.fileno())  # data on disk BEFORE it is marked done
+                    with db:
+                        # store one entry for each file with the file's checksum, 
+                        # its start posn in the processed output file and num chunks it contains
+                        db.execute("INSERT OR REPLACE INTO files VALUES (?,?,?,?,?,?)",
+                                   (key, wanted[key], start, len(block),
+                                    hashlib.sha256(block).hexdigest(), len(chunks)))
+                    count += len(chunks)
+                    if not chunks:
+                        empty_files.append(str(path))
+                        print(f"[WARNING] {path}: no chunks produced.", file=sys.stderr)
+                    print(f"[OK] {path}: {len(chunks)} chunks")
+
+                for key, path in todo:
+                    if stop:
+                        break
+                    try:
+                        commit(key, path, parse_file(path, _category(path, root), chunk_size, overlap))
+                    except Exception as exc:
+                        fail(path, exc)
+    finally: # restore the old system signals
+        for s, handler in previous.items():
+            signal.signal(s, handler)
+
+    status = "[STOPPED] Run again to resume." if stop else "[DONE]"
+    print(f"\n{status} {count} chunks in {output}")
+    return IngestResult(count, tuple(errors), tuple(empty_files), stop[0] if stop else 0)
 
 
 def build_arg_parser():
@@ -760,13 +847,13 @@ def main():
     print(f"Overlap:                  {overlap} chars")
     print("==============================================\n")
     
-    result = ingest_directory(
-        data_dir=args.data_dir,
-        output_path=args.output,
-        chunk_size=chunk_size,
-        overlap=overlap,
-        include_pdfs=not args.skip_pdfs,
-    )
+    extensions = set(PARSERS)
+    if args.skip_pdfs:
+        extensions.discard(".pdf")
+    result = ingest_directory(args.data_dir, args.output,
+                              chunk_size, overlap, parse_file, extensions)
+    if result.interrupted:
+        raise SystemExit(128 + result.interrupted)
     if not result.count or result.errors:
         raise SystemExit(1)
 
