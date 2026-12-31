@@ -230,7 +230,7 @@ def chunk_json(file_path: Path,category: str,max_chunk_size: int = 1200, overlap
 
     # 2. NVD CVE 2.0 Feed
     if isinstance(data, dict) and "vulnerabilities" in data:
-        return _parse_nvd_feed(data, file_path, category)
+        return _parse_nvd_feed(data, file_path, category, max_chunk_size, overlap)
 
     # 3. MISP Event JSON
     if isinstance(data, dict) and "Event" in data and isinstance(data["Event"], dict):
