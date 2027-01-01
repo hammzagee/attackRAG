@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-from parsers import PARSERS, parse_file
+from src.parsers import PARSERS, parse_file
 
 DEFAULT_CHUNKS_PATH = "res/processed_chunks.json"
 DEFAULT_CONTEXT_WINDOW = 8192
