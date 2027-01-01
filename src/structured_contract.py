@@ -71,8 +71,10 @@ def validate_response(data,evidence):
 class LocalSchemaClient:
     def __init__(self,model='llama3.2:3b',base_url='http://localhost:11434'):
         self.model=model;self.base_url=base_url.rstrip('/')
+    def build_request(self,question,evidence):
+        return request_body(self.model,question,evidence)
     def call(self,question,evidence):
-        body=request_body(self.model,question,evidence)
+        body=self.build_request(question,evidence)
         req=urllib.request.Request(self.base_url+'/api/chat',data=json.dumps(body).encode(),headers={'Content-Type':'application/json'})
         try:
             with urllib.request.urlopen(req,timeout=300) as response:result=json.load(response)

@@ -20,18 +20,6 @@ from pathlib import Path
 import src  # noqa: F401
 import streamlit as st
 
-from src.indexer import AttackRAGIndexer, IndexConfig
-from src.ingest import (
-    DEFAULT_CHUNKS_PATH,
-    DEFAULT_CHUNKS_REQUESTED,
-    DEFAULT_CONTEXT_WINDOW,
-    DEFAULT_OVERLAP_RATIO,
-    calculate_chunk_size,
-    ingest_directory,
-)
-from src.models import load_chunks
-from src.retriever import AttackRAGRetriever, RetrievalMode, RetrieverConfig
-
 st.set_page_config(
     page_title="AttackRAG — Module 2 Explorer",
     layout="wide",
@@ -50,6 +38,7 @@ def _discover_indexes(root: Path = Path("indexes")) -> list[Path]:
 
 
 def _discover_chunk_files(recent_output: str | None = None) -> list[Path]:
+    from src.ingest import DEFAULT_CHUNKS_PATH
     candidates = [Path(DEFAULT_CHUNKS_PATH)]
     if recent_output:
         candidates.insert(0, Path(recent_output))
@@ -62,7 +51,8 @@ def _load_retriever(
     reranker_model: str,
     rerank_threshold: float,
     candidate_k: int,
-) -> AttackRAGRetriever:
+):
+    from src.retriever import AttackRAGRetriever, RetrieverConfig
     return AttackRAGRetriever(
         Path(index_dir),
         config=RetrieverConfig(
@@ -119,8 +109,7 @@ def _render_result_cards(result) -> None:
                 st.json(meta)
 
 
-def _tab_search() -> None:
-    st.subheader("Interactive Hybrid Retrieval Explorer")
+def _controls(search=True):
 
     indexes = _discover_indexes()
     if not indexes:
@@ -143,12 +132,12 @@ def _tab_search() -> None:
             f"Dim: `{manifest['embedding_dim']}`"
         )
 
-        mode: RetrievalMode = st.selectbox(
+        mode = st.selectbox(
             "Retrieval mode",
             ["hybrid_rerank", "hybrid", "dense", "bm25"],
             index=0,
         )
-        compare_all = st.checkbox("Compare all 4 modes side by side", value=False)
+        compare_all = search and st.checkbox("Compare all 4 modes side by side", value=False)
         top_k = st.slider("Top-K results", min_value=1, max_value=15, value=5)
         candidate_k = st.slider("RRF candidate pool (candidate_k)", min_value=10, max_value=60, value=30)
         rerank_threshold = st.number_input(
@@ -189,6 +178,23 @@ def _tab_search() -> None:
         )
         cve_filter = st.text_input("Exact CVE ID (e.g. CVE-2026-109618)", value="").strip()
 
+    filters = {k:v for k,v in (("format",fmt_filter),("attack_category",cat_filter),
+                                ("cve",cve_filter)) if v and v != "(all)"}
+    return dict(index=selected_idx, reranker=reranker_model, threshold=float(rerank_threshold),
+                candidates=int(candidate_k), mode=mode, top_k=top_k, filters=filters,
+                compare=compare_all)
+
+
+def _tab_search() -> None:
+    st.subheader("Interactive Hybrid Retrieval Explorer")
+    cfg = _controls()
+    if not cfg:
+        return
+    selected_idx, reranker_model = cfg["index"], cfg["reranker"]
+    rerank_threshold, candidate_k = cfg["threshold"], cfg["candidates"]
+    mode, top_k, compare_all = cfg["mode"], cfg["top_k"], cfg["compare"]
+    active_filters = cfg["filters"] or None
+
     preset_queries = [
         "",
         "Which Sigma rule detects PHP2Shell CVE-2026-109618 and CVE-2026-109619 exploitation?",
@@ -204,13 +210,6 @@ def _tab_search() -> None:
         placeholder="e.g. What vulnerability is CVE-2026-61500 in Rejetto HTTP File Server?",
     )
 
-    filters = {
-        "format": None if fmt_filter == "(all)" else fmt_filter,
-        "attack_category": None if cat_filter == "(all)" else cat_filter,
-        "cve": cve_filter or None,
-    }
-    active_filters = {k: v for k, v in filters.items() if v is not None} or None
-
     if st.button("Search", type="primary") and query.strip():
         try:
             retriever = _load_retriever(
@@ -220,7 +219,7 @@ def _tab_search() -> None:
                 int(candidate_k),
             )
             if compare_all:
-                modes: list[RetrievalMode] = ["dense", "bm25", "hybrid", "hybrid_rerank"]
+                modes = ["dense", "bm25", "hybrid", "hybrid_rerank"]
                 tabs = st.tabs(modes)
                 for tab, m in zip(tabs, modes):
                     with tab:
@@ -244,6 +243,16 @@ def _tab_search() -> None:
 
 
 def _tab_chunks_and_index() -> None:
+    from src.indexer import AttackRAGIndexer, IndexConfig
+    from src.ingest import (
+        DEFAULT_CHUNKS_PATH,
+        DEFAULT_CHUNKS_REQUESTED,
+        DEFAULT_CONTEXT_WINDOW,
+        DEFAULT_OVERLAP_RATIO,
+        calculate_chunk_size,
+        ingest_directory,
+    )
+    from src.models import load_chunks
     st.subheader("Process Corpus Chunks & Build FAISS + BM25 Index")
 
     col_left, col_right = st.columns(2)
@@ -396,15 +405,19 @@ def _tab_benchmarks() -> None:
 
 
 def main() -> None:
-    st.title("AttackRAG — Module 2 Indexing & Retrieval Explorer")
-    tab1, tab2, tab3 = st.tabs(
-        ["Search & Inspect", "Process Chunks & Build Index", "Benchmarks"]
-    )
-    with tab1:
+    from scripts.answer_lab_ui import lab
+    st.title("AttackRAG")
+    page = st.radio("Workspace", ["Answer Lab", "Search & Inspect",
+                    "Process Chunks & Build Index", "Benchmarks"],
+                    horizontal=True, label_visibility="collapsed")
+    st.divider()
+    if page == "Answer Lab":
+        lab(_controls, _load_retriever)
+    elif page == "Search & Inspect":
         _tab_search()
-    with tab2:
+    elif page == "Process Chunks & Build Index":
         _tab_chunks_and_index()
-    with tab3:
+    else:
         _tab_benchmarks()
 
 
